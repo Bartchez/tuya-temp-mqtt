@@ -10,7 +10,12 @@
 static constexpr uint8_t PIN_I2C_SCL = 24;
 static constexpr uint8_t PIN_I2C_SDA = 17;
 static constexpr uint8_t GXHT40_ADDR = 0x44;
-static constexpr uint32_t STATE_FLASH_ADDR = 0x1E8000; // wolny sektor (RF = 0x1E3000)
+// Pin wbudowanego przycisku wykryty z /pins: P22 (active LOW)
+static constexpr uint8_t PIN_BTN = 22;
+
+// Sektory Flash (RF kalibracja jest na 0x1E3000 - nigdy jej nie ruszamy!)
+static constexpr uint32_t STATE_FLASH_ADDR  = 0x1E8000;
+static constexpr uint32_t CONFIG_FLASH_ADDR = 0x1E9000;
 
 struct SavedState {
     uint32_t magic;
@@ -20,18 +25,26 @@ struct SavedState {
 };
 static constexpr uint32_t STATE_MAGIC = 0x54483031; // "TH01"
 
-// === Progi wysylki i interwal sprawdzania (bez Wi-Fi!) ===
-static constexpr uint32_t SLEEP_DURATION_MS = 300000; // 5 minut (300 s)
-static constexpr int DELTA_TEMP_X10 = 10;             // 1.0 C (w dziesiatych stopnia)
-static constexpr int DELTA_HUM = 3;                   // 3 % RH
+struct SavedConfig {
+    uint32_t magic;
+    char     wifi_ssid[33];
+    char     wifi_pass[65];
+    char     mqtt_host[33];
+    uint16_t mqtt_port;
+    char     mqtt_user[33];
+    char     mqtt_pass[33];
+    char     dev_name[33];
+    uint16_t sleep_sec;      // domyslnie 300 s (5 min)
+    uint8_t  delta_temp_x10; // domyslnie 10 (1.0 C)
+    uint8_t  delta_hum;      // domyslnie 3 (3 % RH)
+    uint8_t  use_static_ip;  // 1 = 192.168.1.149, 0 = DHCP
+    uint8_t  ip[4];
+    uint8_t  gw[4];
+    uint8_t  sn[4];
+    uint32_t checksum;
+};
+static constexpr uint32_t CONFIG_MAGIC = 0x43464732; // "CFG2"
 
-// === Stale IP dla blyskawicznego polaczenia Wi-Fi (< 1.5 s bez DHCP) ===
-static const IPAddress STATIC_IP(192, 168, 1, 149);
-static const IPAddress GATEWAY(192, 168, 1, 1);
-static const IPAddress SUBNET(255, 255, 255, 0);
-static const IPAddress DNS_IP(192, 168, 1, 1);
-
-// === Identyfikatory F&Home (zgodne z projektem czujnik obecnosci) ===
 static const char* DEV_KEY = "barex_th01_c8478c428848";
 static const char* DEV_UID = "fhome_barex_th01_c8478c428848";
 static const char* SERVICE_TOPIC = "fhome/barex_th01/service";
@@ -39,6 +52,59 @@ static const char* SERVICE_TOPIC = "fhome/barex_th01/service";
 static WiFiClient wifiClient;
 static PubSubClient mqtt(wifiClient);
 static WebServer server(80);
+
+static SavedConfig cfg;
+static bool serviceMode = false;
+static bool apConfigMode = false;
+static int g_temp10 = 0;
+static int g_hum = 0;
+static uint32_t lastServiceReadMs = 0;
+
+// ==================== Flash Config & State ====================
+static uint32_t calcConfigCrc(const SavedConfig& c) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&c);
+    size_t len = offsetof(SavedConfig, checksum);
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
+}
+
+static void loadDefaultConfig() {
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.magic = CONFIG_MAGIC;
+    strncpy(cfg.wifi_ssid, WIFI_SSID, sizeof(cfg.wifi_ssid) - 1);
+    strncpy(cfg.wifi_pass, WIFI_PASS, sizeof(cfg.wifi_pass) - 1);
+    strncpy(cfg.mqtt_host, MQTT_HOST, sizeof(cfg.mqtt_host) - 1);
+    cfg.mqtt_port = MQTT_PORT;
+    strncpy(cfg.mqtt_user, MQTT_USER, sizeof(cfg.mqtt_user) - 1);
+    strncpy(cfg.mqtt_pass, MQTT_PASS, sizeof(cfg.mqtt_pass) - 1);
+    strncpy(cfg.dev_name, "Barex TH01", sizeof(cfg.dev_name) - 1);
+    cfg.sleep_sec = 300;
+    cfg.delta_temp_x10 = 10;
+    cfg.delta_hum = 3;
+    cfg.use_static_ip = 1;
+    cfg.ip[0] = 192; cfg.ip[1] = 168; cfg.ip[2] = 1; cfg.ip[3] = 149;
+    cfg.gw[0] = 192; cfg.gw[1] = 168; cfg.gw[2] = 1; cfg.gw[3] = 1;
+    cfg.sn[0] = 255; cfg.sn[1] = 255; cfg.sn[2] = 255; cfg.sn[3] = 0;
+    cfg.checksum = calcConfigCrc(cfg);
+}
+
+static void loadConfig() {
+    SavedConfig tmp = {};
+    lt_flash_read(CONFIG_FLASH_ADDR, reinterpret_cast<uint8_t*>(&tmp), sizeof(tmp));
+    if (tmp.magic == CONFIG_MAGIC && tmp.checksum == calcConfigCrc(tmp)) {
+        cfg = tmp;
+    } else {
+        loadDefaultConfig();
+    }
+}
+
+static void saveConfig() {
+    cfg.magic = CONFIG_MAGIC;
+    cfg.checksum = calcConfigCrc(cfg);
+    lt_flash_erase_block(CONFIG_FLASH_ADDR);
+    lt_flash_write(CONFIG_FLASH_ADDR, reinterpret_cast<const uint8_t*>(&cfg), sizeof(cfg));
+}
 
 static bool loadSavedState(int& lastTemp10, int& lastHum) {
     SavedState st = {};
@@ -61,49 +127,26 @@ static void saveStateToFlash(int temp10, int hum) {
     lt_flash_write(STATE_FLASH_ADDR, reinterpret_cast<const uint8_t*>(&st), sizeof(st));
 }
 
-static bool serviceMode = false;
-static int g_temp10 = 0;
-static int g_hum = 0;
-static uint32_t lastServiceReadMs = 0;
-
 // ==================== Software I2C dla GXHT40 ====================
 static inline void i2cDelay() { delayMicroseconds(5); }
-
 static void i2cSdaHigh() { pinMode(PIN_I2C_SDA, INPUT_PULLUP); }
 static void i2cSdaLow()  { pinMode(PIN_I2C_SDA, OUTPUT); digitalWrite(PIN_I2C_SDA, LOW); }
 static void i2cSclHigh() { pinMode(PIN_I2C_SCL, INPUT_PULLUP); }
 static void i2cSclLow()  { pinMode(PIN_I2C_SCL, OUTPUT); digitalWrite(PIN_I2C_SCL, LOW); }
 
-static void i2cInit() {
-    i2cSdaHigh();
-    i2cSclHigh();
-    delayMicroseconds(20);
-}
-
-static void i2cStart() {
-    i2cSdaHigh(); i2cSclHigh(); i2cDelay();
-    i2cSdaLow();  i2cDelay();
-    i2cSclLow();  i2cDelay();
-}
-
-static void i2cStop() {
-    i2cSdaLow();  i2cDelay();
-    i2cSclHigh(); i2cDelay();
-    i2cSdaHigh(); i2cDelay();
-}
+static void i2cInit() { i2cSdaHigh(); i2cSclHigh(); delayMicroseconds(20); }
+static void i2cStart() { i2cSdaHigh(); i2cSclHigh(); i2cDelay(); i2cSdaLow(); i2cDelay(); i2cSclLow(); i2cDelay(); }
+static void i2cStop()  { i2cSdaLow();  i2cDelay(); i2cSclHigh(); i2cDelay(); i2cSdaHigh(); i2cDelay(); }
 
 static bool i2cWriteByte(uint8_t b) {
     for (int i = 0; i < 8; i++) {
         if (b & 0x80) i2cSdaHigh(); else i2cSdaLow();
-        i2cDelay();
-        i2cSclHigh(); i2cDelay();
-        i2cSclLow();  i2cDelay();
+        i2cDelay(); i2cSclHigh(); i2cDelay(); i2cSclLow(); i2cDelay();
         b <<= 1;
     }
-    i2cSdaHigh(); i2cDelay();
-    i2cSclHigh(); i2cDelay();
+    i2cSdaHigh(); i2cDelay(); i2cSclHigh(); i2cDelay();
     bool ack = (digitalRead(PIN_I2C_SDA) == LOW);
-    i2cSclLow();  i2cDelay();
+    i2cSclLow(); i2cDelay();
     return ack;
 }
 
@@ -114,12 +157,10 @@ static uint8_t i2cReadByte(bool sendAck) {
         b <<= 1;
         i2cSclHigh(); i2cDelay();
         if (digitalRead(PIN_I2C_SDA) == HIGH) b |= 1;
-        i2cSclLow();  i2cDelay();
+        i2cSclLow(); i2cDelay();
     }
     if (sendAck) i2cSdaLow(); else i2cSdaHigh();
-    i2cDelay();
-    i2cSclHigh(); i2cDelay();
-    i2cSclLow();  i2cDelay();
+    i2cDelay(); i2cSclHigh(); i2cDelay(); i2cSclLow(); i2cDelay();
     i2cSdaHigh();
     return b;
 }
@@ -143,14 +184,12 @@ static bool readGxht40(int& outTemp10, int& outHum) {
     if (!i2cWriteByte(0xFD))                   { i2cStop(); return false; }
     i2cStop();
 
-    delay(12); // czas konwersji high-precision GXHT40 (~7 ms)
+    delay(12);
 
     i2cStart();
     if (!i2cWriteByte((GXHT40_ADDR << 1) | 1)) { i2cStop(); return false; }
     uint8_t d[6];
-    for (int i = 0; i < 6; i++) {
-        d[i] = i2cReadByte(i < 5);
-    }
+    for (int i = 0; i < 6; i++) d[i] = i2cReadByte(i < 5);
     i2cStop();
 
     if (crc8Sht(d[0], d[1]) != d[2]) return false;
@@ -173,6 +212,9 @@ static bool readGxht40(int& outTemp10, int& outHum) {
 static void goDeepSleep(uint32_t ms) {
     WiFi.disconnect(true);
     delay(20);
+    if (PIN_BTN != 255) {
+        lt_deep_sleep_config_gpio(1UL << PIN_BTN, false); // wybudzenie stanem LOW (przycisk)
+    }
     lt_deep_sleep_config_timer(ms);
     lt_deep_sleep_enter();
     while (true) { delay(1000); }
@@ -190,7 +232,8 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
 
 static void publishFhomeDiscovery() {
     String dev = String("\"device\":{\"identifiers\":[\"fhome_var_") + DEV_KEY +
-                 "\"],\"name\":\"Barex TH01\",\"manufacturer\":\"F&F Filipowski Sp. k.\",\"model\":\"mh-developer\"}";
+                 "\"],\"name\":\"" + String(cfg.dev_name) +
+                 "\",\"manufacturer\":\"F&F Filipowski Sp. k.\",\"model\":\"mh-developer\"}";
 
     auto pubCfg = [&](const char* prop, const char* label, const char* unit, const char* dclass) {
         String eid = String(DEV_UID) + "_" + prop;
@@ -209,15 +252,9 @@ static void publishFhomeDiscovery() {
 }
 
 static void publishFhomeState(int temp10, int hum) {
-    char tbuf[16];
-    int whole = temp10 / 10;
-    int frac = abs(temp10 % 10);
-    snprintf(tbuf, sizeof(tbuf), "%d.%d", whole, frac);
-
-    char hbuf[8];
+    char tbuf[16], hbuf[8], ipbuf[20];
+    snprintf(tbuf, sizeof(tbuf), "%d.%d", temp10 / 10, abs(temp10 % 10));
     snprintf(hbuf, sizeof(hbuf), "%d", hum);
-
-    char ipbuf[20];
     IPAddress ip = WiFi.localIP();
     snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
 
@@ -227,24 +264,69 @@ static void publishFhomeState(int temp10, int hum) {
     mqtt.publish((base + "ip/state").c_str(), ipbuf, true);
 }
 
-// ==================== Tryb serwisowy WWW + OTA ====================
-static void startServiceWebServer() {
+// ==================== Panel WWW + Konfiguracja Wi-Fi/MQTT + OTA ====================
+static void startWebServer() {
     server.on("/", HTTP_GET, []() {
         char tbuf[16];
         snprintf(tbuf, sizeof(tbuf), "%d.%d", g_temp10 / 10, abs(g_temp10 % 10));
-        String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Barex TH01 Serwis</title></head>"
-                      "<body style='font-family:Arial;background:#1a1a1a;color:#eee;text-align:center;padding:30px;'>"
-                      "<h2>Barex TH01 (BK7238 Ultra-Battery)</h2>"
-                      "<p><b>Temperatura:</b> " + String(tbuf) + " &deg;C</p>"
-                      "<p><b>Wilgotność:</b> " + String(g_hum) + " %</p>"
-                      "<p>Tryb serwisowy aktywny (<code>fhome/barex_th01/service = 1</code>).</p>"
-                      "<p>Wyślij <code>0</code> na ten temat MQTT, aby wrócić do DeepSleep.</p>"
-                      "<hr><h3>Aktualizacja OTA (.rbl / .bin)</h3>"
+        String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Barex TH01 Konfiguracja</title>"
+                      "<style>body{font-family:Arial;background:#181a1f;color:#eee;max-width:440px;margin:20px auto;padding:16px}"
+                      "input{width:100%;padding:8px;margin:4px 0 12px;box-sizing:border-box;border-radius:4px;border:1px solid #444;background:#262930;color:#fff}"
+                      "button,input[type=submit]{width:100%;padding:10px;background:#2196F3;color:#fff;border:0;border-radius:5px;font-size:15px;cursor:pointer}"
+                      ".card{background:#22252b;padding:14px;border-radius:8px;margin-bottom:14px}</style></head><body>"
+                      "<h2>Barex TH01 (BK7238)</h2>"
+                      "<div class='card'><b>Temperatura:</b> " + String(tbuf) + " &deg;C &nbsp;|&nbsp; <b>Wilgotność:</b> " + String(g_hum) + " %</div>"
+                      "<div class='card'><h3>Konfiguracja Wi-Fi i MQTT</h3><form method='POST' action='/save'>"
+                      "Wi-Fi SSID:<input name='ssid' value='" + String(cfg.wifi_ssid) + "'>"
+                      "Wi-Fi Hasło:<input type='password' name='wpass' value='" + String(cfg.wifi_pass) + "'>"
+                      "MQTT Host:<input name='mhost' value='" + String(cfg.mqtt_host) + "'>"
+                      "MQTT Port:<input type='number' name='mport' value='" + String(cfg.mqtt_port) + "'>"
+                      "MQTT User:<input name='muser' value='" + String(cfg.mqtt_user) + "'>"
+                      "MQTT Hasło:<input type='password' name='mpass' value='" + String(cfg.mqtt_pass) + "'>"
+                      "Nazwa w F&amp;Home:<input name='dname' value='" + String(cfg.dev_name) + "'>"
+                      "Interwał sprawdzania (sek):<input type='number' name='ssec' value='" + String(cfg.sleep_sec) + "'>"
+                      "Próg ΔTemp (×0.1°C, 10=1.0°C):<input type='number' name='dt' value='" + String(cfg.delta_temp_x10) + "'>"
+                      "Próg ΔWilg (%):<input type='number' name='dh' value='" + String(cfg.delta_hum) + "'>"
+                      "<input type='submit' value='Zapisz i zrestartuj'></form></div>"
+                      "<div class='card'><h3>Aktualizacja OTA (.rbl)</h3>"
                       "<form method='POST' action='/update' enctype='multipart/form-data'>"
-                      "<input type='file' name='update'><br><br>"
-                      "<input type='submit' value='Wgraj OTA'></form>"
+                      "<input type='file' name='update'><input type='submit' value='Wgraj OTA'></form></div>"
                       "</body></html>";
         server.send(200, "text/html", html);
+    });
+
+    server.on("/save", HTTP_POST, []() {
+        if (server.hasArg("ssid"))  strncpy(cfg.wifi_ssid, server.arg("ssid").c_str(), sizeof(cfg.wifi_ssid) - 1);
+        if (server.hasArg("wpass")) strncpy(cfg.wifi_pass, server.arg("wpass").c_str(), sizeof(cfg.wifi_pass) - 1);
+        if (server.hasArg("mhost")) strncpy(cfg.mqtt_host, server.arg("mhost").c_str(), sizeof(cfg.mqtt_host) - 1);
+        if (server.hasArg("mport")) cfg.mqtt_port = server.arg("mport").toInt();
+        if (server.hasArg("muser")) strncpy(cfg.mqtt_user, server.arg("muser").c_str(), sizeof(cfg.mqtt_user) - 1);
+        if (server.hasArg("mpass")) strncpy(cfg.mqtt_pass, server.arg("mpass").c_str(), sizeof(cfg.mqtt_pass) - 1);
+        if (server.hasArg("dname")) strncpy(cfg.dev_name,  server.arg("dname").c_str(), sizeof(cfg.dev_name) - 1);
+        if (server.hasArg("ssec"))  cfg.sleep_sec = max(10, (int)server.arg("ssec").toInt());
+        if (server.hasArg("dt"))    cfg.delta_temp_x10 = max(1, (int)server.arg("dt").toInt());
+        if (server.hasArg("dh"))    cfg.delta_hum = max(1, (int)server.arg("dh").toInt());
+        saveConfig();
+        // Wyczysc zapisany stan, zeby po restarcie wyslal nowe Discovery + pomiar
+        lt_flash_erase_block(STATE_FLASH_ADDR);
+        server.send(200, "text/html", "<h3>Zapisano! Restart czujnika...</h3>");
+        delay(600);
+        LT.restart();
+    });
+
+    // Diagnostyka GPIO do wykrycia pinu przycisku
+    server.on("/pins", HTTP_GET, []() {
+        static const uint8_t cand[] = {0, 1, 6, 7, 8, 9, 14, 15, 16, 20, 22, 23, 26, 28};
+        String out = "{";
+        for (size_t i = 0; i < sizeof(cand); i++) {
+            pinMode(cand[i], INPUT_PULLUP);
+            delayMicroseconds(20);
+            int v = digitalRead(cand[i]);
+            if (i > 0) out += ",";
+            out += "\"P" + String(cand[i]) + "\":" + String(v);
+        }
+        out += "}";
+        server.send(200, "application/json", out);
     });
 
     server.on("/update", HTTP_POST,
@@ -267,33 +349,60 @@ static void startServiceWebServer() {
     server.begin();
 }
 
+static void enterApConfigMode() {
+    apConfigMode = true;
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP("Barex_TH01_Config");
+    startWebServer();
+}
+
 // ==================== Main Setup & Loop ====================
 void setup() {
-    // 1. NAJPIERW odczyt GXHT40 BEZ wlaczania Wi-Fi (~20 ms @ 15 mA!)
+    loadConfig();
+
+    // Sprawdz czy przycisk jest przytrzymany przez 3 sekundy przy starcie -> tryb AP konfiguracji!
+    bool forceSend = false;
+    if (PIN_BTN != 255) {
+        pinMode(PIN_BTN, INPUT_PULLUP);
+        if (digitalRead(PIN_BTN) == LOW) {
+            forceSend = true;
+            uint32_t t0 = millis();
+            while (digitalRead(PIN_BTN) == LOW && (millis() - t0) < 3000) {
+                delay(20);
+            }
+            if ((millis() - t0) >= 3000) {
+                readGxht40(g_temp10, g_hum);
+                enterApConfigMode();
+                return;
+            }
+        }
+    }
+
+    // 1. Odczyt GXHT40 BEZ wlaczania Wi-Fi (~20 ms @ 15 mA!)
     bool ok = readGxht40(g_temp10, g_hum);
-    if (!ok) {
-        // Jesli odczyt sie nie udal, sprobuj jeszcze raz po 20 ms
-        delay(20);
-        ok = readGxht40(g_temp10, g_hum);
-    }
+    if (!ok) { delay(20); ok = readGxht40(g_temp10, g_hum); }
 
-    // 2. Odczyt ostatnio wyslanych wartosci z Flash (0x1E8000)
-    int lastTemp10 = -9999;
-    int lastHum    = -9999;
+    // 2. Odczyt ostatnio wyslanych wartosci z Flash
+    int lastTemp10 = -9999, lastHum = -9999;
     bool firstBoot = !loadSavedState(lastTemp10, lastHum);
-    bool changed = firstBoot
-                || (ok && abs(g_temp10 - lastTemp10) >= DELTA_TEMP_X10)
-                || (ok && abs(g_hum - lastHum) >= DELTA_HUM);
 
-    // Jesli brak zmiany (< 1.0 C i < 3% RH), NATYCHMIAST spimy BEZ wlaczania Wi-Fi!
+    bool changed = firstBoot || forceSend
+                || (ok && abs(g_temp10 - lastTemp10) >= (int)cfg.delta_temp_x10)
+                || (ok && abs(g_hum - lastHum) >= (int)cfg.delta_hum);
+
     if (!changed) {
-        goDeepSleep(SLEEP_DURATION_MS);
+        goDeepSleep((uint32_t)cfg.sleep_sec * 1000UL);
     }
 
-    // 3. Zmiana wykryta -> wlacz Wi-Fi ze stalym IP i wyslij po MQTT
+    // 3. Zmiana wykryta -> wlacz Wi-Fi i wyslij po MQTT
     WiFi.mode(WIFI_STA);
-    WiFi.config(STATIC_IP, GATEWAY, SUBNET, DNS_IP);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    if (cfg.use_static_ip) {
+        WiFi.config(IPAddress(cfg.ip[0], cfg.ip[1], cfg.ip[2], cfg.ip[3]),
+                    IPAddress(cfg.gw[0], cfg.gw[1], cfg.gw[2], cfg.gw[3]),
+                    IPAddress(cfg.sn[0], cfg.sn[1], cfg.sn[2], cfg.sn[3]),
+                    IPAddress(cfg.gw[0], cfg.gw[1], cfg.gw[2], cfg.gw[3]));
+    }
+    WiFi.begin(cfg.wifi_ssid, cfg.wifi_pass);
 
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && (millis() - t0) < 8000) {
@@ -302,36 +411,25 @@ void setup() {
 
     if (WiFi.status() == WL_CONNECTED) {
         mqtt.setBufferSize(1024);
-        mqtt.setServer(MQTT_HOST, MQTT_PORT);
+        mqtt.setServer(cfg.mqtt_host, cfg.mqtt_port);
         mqtt.setCallback(mqttCallback);
 
         String clientId = String("TH01-") + DEV_KEY;
-        if (mqtt.connect(clientId.c_str(), MQTT_USER, MQTT_PASS)) {
+        if (mqtt.connect(clientId.c_str(), cfg.mqtt_user, cfg.mqtt_pass)) {
             mqtt.subscribe(SERVICE_TOPIC);
-            if (firstBoot) {
-                publishFhomeDiscovery();
-            }
-            if (ok) {
-                publishFhomeState(g_temp10, g_hum);
-            }
+            if (firstBoot || forceSend) publishFhomeDiscovery();
+            if (ok) publishFhomeState(g_temp10, g_hum);
 
-            // Krotkie okno 400 ms na odbior ewentualnej flagi trybu serwisowego (retained)
             uint32_t m0 = millis();
-            while (millis() - m0 < 400) {
-                mqtt.loop();
-                delay(10);
-            }
+            while (millis() - m0 < 400) { mqtt.loop(); delay(10); }
 
-            // Zapisz nowe wartosci do Flash dopiero po udanej wysylce MQTT
-            if (ok) {
-                saveStateToFlash(g_temp10, g_hum);
-            }
+            if (ok) saveStateToFlash(g_temp10, g_hum);
 
             if (serviceMode) {
                 publishFhomeDiscovery();
-                startServiceWebServer();
+                startWebServer();
                 lastServiceReadMs = millis();
-                return; // Zostajemy obudzeni w trybie serwisowym!
+                return;
             }
 
             mqtt.disconnect();
@@ -339,19 +437,17 @@ void setup() {
         }
     }
 
-    // 4. Natychmiastowy powrot do DeepSleep na 5 minut
-    goDeepSleep(SLEEP_DURATION_MS);
+    goDeepSleep((uint32_t)cfg.sleep_sec * 1000UL);
 }
 
 void loop() {
-    // Wykonywane TYLKO w trybie serwisowym (fhome/barex_th01/service = 1)
     server.handleClient();
-    if (mqtt.connected()) {
-        mqtt.loop();
+    if (apConfigMode) {
+        delay(10);
+        return;
     }
-    if (!serviceMode) {
-        goDeepSleep(SLEEP_DURATION_MS);
-    }
+    if (mqtt.connected()) mqtt.loop();
+    if (!serviceMode) goDeepSleep((uint32_t)cfg.sleep_sec * 1000UL);
     if (millis() - lastServiceReadMs > 15000) {
         lastServiceReadMs = millis();
         if (readGxht40(g_temp10, g_hum) && mqtt.connected()) {

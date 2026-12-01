@@ -6,6 +6,7 @@ Projekt zastąpienia fabrycznego oprogramowania Tuya w bateryjnym czujniku tempe
 - **Model:** Barex / Tuya TH01 (`SERSORS_TEMPHUM_TY_T01_V4`, zasilanie 2x AAA)
 - **Moduł Wi-Fi:** `T1-CHL` (`AU5250XA`) — **Tuya T1-C-HL** (SoC **Beken BK7238**, 2 MB Flash Puya `P25Q16HBK`)
 - **Czujnik temp./wilg.:** **`GXHT40`** (kompatybilny z SHT40, I2C `0x44`, **`SCL = P24`**, **`SDA = P17`**, brak TuyaMCU)
+- **Przycisk na obudowie:** **`P22`** (active LOW) — wybudzanie z `DeepSleep`, krótkie kliknięcie = natychmiastowa wysyłka MQTT, przytrzymanie **3 s** = tryb AP **`Barex_TH01_Config`** (`http://192.168.4.1`) do konfiguracji Wi-Fi/MQTT i OTA
 - **Firmware docelowy:** **Własny firmware Ultra-Battery (PlatformIO + LibreTiny `generic-bk7238`)**
 - **IP (LAN, statyczne):** `192.168.1.149` (MAC: `c8:47:8c:42:88:48`)
 
