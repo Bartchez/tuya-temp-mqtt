@@ -43,9 +43,8 @@ struct SavedConfig {
     uint8_t  sn[4];
     uint32_t checksum;
 };
-static constexpr uint32_t CONFIG_MAGIC = 0x43464733; // "CFG3"
+static constexpr uint32_t CONFIG_MAGIC = 0x43464734; // "CFG4"
 
-static const char* DEV_MAC = "c8478c428848";
 static const char* SERVICE_TOPIC = "fhome/barex_th01/service";
 
 static WiFiClient wifiClient;
@@ -59,13 +58,22 @@ static int g_temp10 = 0;
 static int g_hum = 0;
 static uint32_t lastServiceReadMs = 0;
 
+static String getDeviceMacClean() {
+    uint8_t mac[6] = {0};
+    WiFi.macAddress(mac);
+    char buf[13];
+    snprintf(buf, sizeof(buf), "%02x%02x%02x%02x%02x%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return String(buf);
+}
+
 static String getCleanDevKey() {
     String s = String(cfg.dev_name);
     s.toLowerCase();
     s.replace(" ", "_");
     s.replace(".", "_");
     if (s.length() == 0) s = "t1h1";
-    return s + "_" + String(DEV_MAC);
+    return s + "_" + getDeviceMacClean();
 }
 
 static String getDevUid() {
@@ -94,7 +102,7 @@ static void loadDefaultConfig() {
     cfg.sleep_sec = 300;
     cfg.delta_temp_x10 = 10;
     cfg.delta_hum = 3;
-    cfg.use_static_ip = 1;
+    cfg.use_static_ip = 0; // DHCP domyslnie, zeby wiele czujnikow nigdy nie mialo kolizji IP
     cfg.ip[0] = 192; cfg.ip[1] = 168; cfg.ip[2] = 1; cfg.ip[3] = 149;
     cfg.gw[0] = 192; cfg.gw[1] = 168; cfg.gw[2] = 1; cfg.gw[3] = 1;
     cfg.sn[0] = 255; cfg.sn[1] = 255; cfg.sn[2] = 255; cfg.sn[3] = 0;
