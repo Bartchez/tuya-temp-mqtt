@@ -15,6 +15,7 @@ venv/
 backups/
 tools/
 secrets.yaml
+secrets.h
 .env
 *.local.json
 
