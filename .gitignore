@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# PlatformIO / ESPHome
+.pio/
+.esphome/
+.vscode/
+
+# Flash dumps & credentials (nie wrzucać backupów flasha z kluczami Wi-Fi/Tuya)
+*.bin
+*.dump
+backups/
+secrets.yaml
+.env
+*.local.json
+
+# OS / editors
+.DS_Store
+Thumbs.db
+*.swp
