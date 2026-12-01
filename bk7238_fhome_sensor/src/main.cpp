@@ -43,10 +43,9 @@ struct SavedConfig {
     uint8_t  sn[4];
     uint32_t checksum;
 };
-static constexpr uint32_t CONFIG_MAGIC = 0x43464732; // "CFG2"
+static constexpr uint32_t CONFIG_MAGIC = 0x43464733; // "CFG3"
 
-static const char* DEV_KEY = "barex_th01_c8478c428848";
-static const char* DEV_UID = "fhome_barex_th01_c8478c428848";
+static const char* DEV_MAC = "c8478c428848";
 static const char* SERVICE_TOPIC = "fhome/barex_th01/service";
 
 static WiFiClient wifiClient;
@@ -59,6 +58,19 @@ static bool apConfigMode = false;
 static int g_temp10 = 0;
 static int g_hum = 0;
 static uint32_t lastServiceReadMs = 0;
+
+static String getCleanDevKey() {
+    String s = String(cfg.dev_name);
+    s.toLowerCase();
+    s.replace(" ", "_");
+    s.replace(".", "_");
+    if (s.length() == 0) s = "t1h1";
+    return s + "_" + String(DEV_MAC);
+}
+
+static String getDevUid() {
+    return "fhome_" + getCleanDevKey();
+}
 
 // ==================== Flash Config & State ====================
 static uint32_t calcConfigCrc(const SavedConfig& c) {
@@ -78,7 +90,7 @@ static void loadDefaultConfig() {
     cfg.mqtt_port = MQTT_PORT;
     strncpy(cfg.mqtt_user, MQTT_USER, sizeof(cfg.mqtt_user) - 1);
     strncpy(cfg.mqtt_pass, MQTT_PASS, sizeof(cfg.mqtt_pass) - 1);
-    strncpy(cfg.dev_name, "Barex TH01", sizeof(cfg.dev_name) - 1);
+    strncpy(cfg.dev_name, "T1H1", sizeof(cfg.dev_name) - 1);
     cfg.sleep_sec = 300;
     cfg.delta_temp_x10 = 10;
     cfg.delta_hum = 3;
@@ -231,12 +243,14 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
 }
 
 static void publishFhomeDiscovery() {
-    String dev = String("\"device\":{\"identifiers\":[\"fhome_var_") + DEV_KEY +
+    String devKey = getCleanDevKey();
+    String devUid = getDevUid();
+    String dev = String("\"device\":{\"identifiers\":[\"fhome_var_") + devKey +
                  "\"],\"name\":\"" + String(cfg.dev_name) +
                  "\",\"manufacturer\":\"F&F Filipowski Sp. k.\",\"model\":\"mh-developer\"}";
 
     auto pubCfg = [&](const char* prop, const char* label, const char* unit, const char* dclass) {
-        String eid = String(DEV_UID) + "_" + prop;
+        String eid = devUid + "_" + prop;
         String topic = "homeassistant/sensor/" + eid + "/config";
         String pl = "{\"name\":\"" + String(label) + "\",\"unique_id\":\"" + eid +
                     "\",\"state_topic\":\"homeassistant/sensor/" + eid + "/state\"";
@@ -258,7 +272,7 @@ static void publishFhomeState(int temp10, int hum) {
     IPAddress ip = WiFi.localIP();
     snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
 
-    String base = String("homeassistant/sensor/") + DEV_UID + "_";
+    String base = "homeassistant/sensor/" + getDevUid() + "_";
     mqtt.publish((base + "temperatura/state").c_str(), tbuf, true);
     mqtt.publish((base + "wilgotnosc/state").c_str(),  hbuf, true);
     mqtt.publish((base + "ip/state").c_str(), ipbuf, true);
@@ -314,6 +328,15 @@ static void startWebServer() {
         LT.restart();
     });
 
+    // Diagnostyka LED: /led?p=26&v=0 (lub v=1)
+    server.on("/led", HTTP_GET, []() {
+        int p = server.arg("p").toInt();
+        int v = server.arg("v").toInt();
+        pinMode(p, OUTPUT);
+        digitalWrite(p, v ? HIGH : LOW);
+        server.send(200, "text/plain", "P" + String(p) + "=" + String(v));
+    });
+
     // Diagnostyka GPIO do wykrycia pinu przycisku
     server.on("/pins", HTTP_GET, []() {
         static const uint8_t cand[] = {0, 1, 6, 7, 8, 9, 14, 15, 16, 20, 22, 23, 26, 28};
@@ -352,7 +375,9 @@ static void startWebServer() {
 static void enterApConfigMode() {
     apConfigMode = true;
     WiFi.mode(WIFI_AP);
-    WiFi.softAP("Barex_TH01_Config");
+    String apName = String(cfg.dev_name) + "_Config";
+    apName.replace(" ", "_");
+    WiFi.softAP(apName.c_str());
     startWebServer();
 }
 
@@ -360,8 +385,8 @@ static void enterApConfigMode() {
 void setup() {
     loadConfig();
 
-    // Sprawdz czy przycisk jest przytrzymany przez 3 sekundy przy starcie -> tryb AP konfiguracji!
-    bool forceSend = false;
+    // Sprawdz czy przycisk wybudzil uklad z DeepSleep (nawet krotki klik!) albo jest trzymany 3 s -> AP!
+    bool forceSend = (LT.getResetReason() == REBOOT_REASON_SLEEP_GPIO);
     if (PIN_BTN != 255) {
         pinMode(PIN_BTN, INPUT_PULLUP);
         if (digitalRead(PIN_BTN) == LOW) {
@@ -414,7 +439,7 @@ void setup() {
         mqtt.setServer(cfg.mqtt_host, cfg.mqtt_port);
         mqtt.setCallback(mqttCallback);
 
-        String clientId = String("TH01-") + DEV_KEY;
+        String clientId = String("TH01-") + getCleanDevKey();
         if (mqtt.connect(clientId.c_str(), cfg.mqtt_user, cfg.mqtt_pass)) {
             mqtt.subscribe(SERVICE_TOPIC);
             if (firstBoot || forceSend) publishFhomeDiscovery();
