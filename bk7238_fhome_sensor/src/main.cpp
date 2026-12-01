@@ -12,6 +12,8 @@ static constexpr uint8_t PIN_I2C_SDA = 17;
 static constexpr uint8_t GXHT40_ADDR = 0x44;
 // Pin wbudowanego przycisku wykryty z /pins: P22 (active LOW)
 static constexpr uint8_t PIN_BTN = 22;
+// Pin wbudowanej diody LED wykryty z /led: P21 (active HIGH)
+static constexpr uint8_t PIN_LED = 21;
 
 // Sektory Flash (RF kalibracja jest na 0x1E3000 - nigdy jej nie ruszamy!)
 static constexpr uint32_t STATE_FLASH_ADDR  = 0x1E8000;
@@ -57,6 +59,23 @@ static bool apConfigMode = false;
 static int g_temp10 = 0;
 static int g_hum = 0;
 static uint32_t lastServiceReadMs = 0;
+static uint32_t lastLedBlinkMs = 0;
+static bool ledState = false;
+
+static void ledSet(bool on) {
+    pinMode(PIN_LED, OUTPUT);
+    ledState = on;
+    digitalWrite(PIN_LED, on ? HIGH : LOW);
+}
+
+static void ledBlink(int count, int onMs, int offMs) {
+    for (int i = 0; i < count; i++) {
+        ledSet(true);
+        delay(onMs);
+        ledSet(false);
+        if (i + 1 < count) delay(offMs);
+    }
+}
 
 static String getDeviceMacClean() {
     uint8_t mac[6] = {0};
@@ -230,6 +249,7 @@ static bool readGxht40(int& outTemp10, int& outHum) {
 
 // ==================== DeepSleep BK7238 ====================
 static void goDeepSleep(uint32_t ms) {
+    ledSet(false);
     WiFi.disconnect(true);
     delay(20);
     if (PIN_BTN != 255) {
@@ -416,6 +436,7 @@ static void startWebServer() {
 
 static void enterApConfigMode() {
     apConfigMode = true;
+    ledBlink(3, 100, 100); // 3 szybkie blyski = wejscie w tryb AP konfiguracji
     WiFi.mode(WIFI_AP);
     String apName = String(cfg.dev_name) + "_Config";
     apName.replace(" ", "_");
@@ -425,6 +446,7 @@ static void enterApConfigMode() {
 
 // ==================== Main Setup & Loop ====================
 void setup() {
+    ledSet(false);
     loadConfig();
 
     // Sprawdz czy przycisk wybudzil uklad z DeepSleep (nawet krotki klik!) albo jest trzymany 3 s -> AP!
@@ -435,8 +457,11 @@ void setup() {
             forceSend = true;
             uint32_t t0 = millis();
             while (digitalRead(PIN_BTN) == LOW && (millis() - t0) < 3000) {
+                // Szybkie mruganie LED podczas odliczania 3 s do trybu AP
+                ledSet(((millis() - t0) / 150) % 2 == 0);
                 delay(20);
             }
+            ledSet(false);
             if ((millis() - t0) >= 3000) {
                 readGxht40(g_temp10, g_hum);
                 enterApConfigMode();
@@ -486,7 +511,10 @@ void setup() {
         if (mqtt.connect(clientId.c_str(), cfg.mqtt_user, cfg.mqtt_pass)) {
             mqtt.subscribe(SERVICE_TOPIC);
             if (firstBoot || forceSend) publishFhomeDiscovery();
-            if (ok) publishFhomeState(g_temp10, g_hum);
+            if (ok) {
+                publishFhomeState(g_temp10, g_hum);
+                ledBlink(1, 80, 0); // 1 krotkie mrugniecie = wyslano pomiar po MQTT
+            }
 
             uint32_t m0 = millis();
             while (millis() - m0 < 400) { mqtt.loop(); delay(10); }
@@ -511,6 +539,11 @@ void setup() {
 void loop() {
     server.handleClient();
     if (apConfigMode) {
+        // Wolne mruganie co 800 ms w trybie konfiguracji AP (192.168.43.1)
+        if (millis() - lastLedBlinkMs >= 800) {
+            lastLedBlinkMs = millis();
+            ledSet(!ledState);
+        }
         delay(10);
         return;
     }
