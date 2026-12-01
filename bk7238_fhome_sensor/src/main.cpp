@@ -429,6 +429,7 @@ void setup() {
 
     // 3. Zmiana wykryta -> wlacz Wi-Fi i wyslij po MQTT
     WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
     if (cfg.use_static_ip) {
         WiFi.config(IPAddress(cfg.ip[0], cfg.ip[1], cfg.ip[2], cfg.ip[3]),
                     IPAddress(cfg.gw[0], cfg.gw[1], cfg.gw[2], cfg.gw[3]),
@@ -438,7 +439,7 @@ void setup() {
     WiFi.begin(cfg.wifi_ssid, cfg.wifi_pass);
 
     uint32_t t0 = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - t0) < 8000) {
+    while (WiFi.status() != WL_CONNECTED && (millis() - t0) < 20000) {
         delay(50);
     }
 
