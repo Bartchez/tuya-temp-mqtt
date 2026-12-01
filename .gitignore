@@ -13,6 +13,7 @@ venv/
 *.bin
 *.dump
 backups/
+tools/
 secrets.yaml
 .env
 *.local.json
