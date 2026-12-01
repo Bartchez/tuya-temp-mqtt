@@ -289,18 +289,29 @@ static void publishFhomeState(int temp10, int hum) {
 // ==================== Panel WWW + Konfiguracja Wi-Fi/MQTT + OTA ====================
 static void startWebServer() {
     server.on("/", HTTP_GET, []() {
-        char tbuf[16];
+        char tbuf[16], ipStr[20], gwStr[20], snStr[20];
         snprintf(tbuf, sizeof(tbuf), "%d.%d", g_temp10 / 10, abs(g_temp10 % 10));
-        String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Barex TH01 Konfiguracja</title>"
+        if (cfg.use_static_ip) {
+            snprintf(ipStr, sizeof(ipStr), "%u.%u.%u.%u", cfg.ip[0], cfg.ip[1], cfg.ip[2], cfg.ip[3]);
+        } else {
+            ipStr[0] = '\0';
+        }
+        snprintf(gwStr, sizeof(gwStr), "%u.%u.%u.%u", cfg.gw[0], cfg.gw[1], cfg.gw[2], cfg.gw[3]);
+        snprintf(snStr, sizeof(snStr), "%u.%u.%u.%u", cfg.sn[0], cfg.sn[1], cfg.sn[2], cfg.sn[3]);
+
+        String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>" + String(cfg.dev_name) + " Konfiguracja</title>"
                       "<style>body{font-family:Arial;background:#181a1f;color:#eee;max-width:440px;margin:20px auto;padding:16px}"
                       "input{width:100%;padding:8px;margin:4px 0 12px;box-sizing:border-box;border-radius:4px;border:1px solid #444;background:#262930;color:#fff}"
                       "button,input[type=submit]{width:100%;padding:10px;background:#2196F3;color:#fff;border:0;border-radius:5px;font-size:15px;cursor:pointer}"
                       ".card{background:#22252b;padding:14px;border-radius:8px;margin-bottom:14px}</style></head><body>"
-                      "<h2>Barex TH01 (BK7238)</h2>"
+                      "<h2>" + String(cfg.dev_name) + " (BK7238)</h2>"
                       "<div class='card'><b>Temperatura:</b> " + String(tbuf) + " &deg;C &nbsp;|&nbsp; <b>Wilgotność:</b> " + String(g_hum) + " %</div>"
-                      "<div class='card'><h3>Konfiguracja Wi-Fi i MQTT</h3><form method='POST' action='/save'>"
+                      "<div class='card'><h3>Konfiguracja Wi-Fi, IP i MQTT</h3><form method='POST' action='/save'>"
                       "Wi-Fi SSID:<input name='ssid' value='" + String(cfg.wifi_ssid) + "'>"
                       "Wi-Fi Hasło:<input type='password' name='wpass' value='" + String(cfg.wifi_pass) + "'>"
+                      "Statyczne IP (puste = DHCP):<input name='sip' placeholder='np. 192.168.1.150' value='" + String(ipStr) + "'>"
+                      "Brama (Gateway):<input name='sgw' value='" + String(gwStr) + "'>"
+                      "Maska podsieci:<input name='ssn' value='" + String(snStr) + "'>"
                       "MQTT Host:<input name='mhost' value='" + String(cfg.mqtt_host) + "'>"
                       "MQTT Port:<input type='number' name='mport' value='" + String(cfg.mqtt_port) + "'>"
                       "MQTT User:<input name='muser' value='" + String(cfg.mqtt_user) + "'>"
@@ -310,7 +321,7 @@ static void startWebServer() {
                       "Próg ΔTemp (×0.1°C, 10=1.0°C):<input type='number' name='dt' value='" + String(cfg.delta_temp_x10) + "'>"
                       "Próg ΔWilg (%):<input type='number' name='dh' value='" + String(cfg.delta_hum) + "'>"
                       "<input type='submit' value='Zapisz i zrestartuj'></form></div>"
-                      "<div class='card'><h3>Aktualizacja OTA (.rbl)</h3>"
+                      "<div class='card'><h3>Aktualizacja OTA (.uf2)</h3>"
                       "<form method='POST' action='/update' enctype='multipart/form-data'>"
                       "<input type='file' name='update'><input type='submit' value='Wgraj OTA'></form></div>"
                       "</body></html>";
@@ -320,6 +331,29 @@ static void startWebServer() {
     server.on("/save", HTTP_POST, []() {
         if (server.hasArg("ssid"))  strncpy(cfg.wifi_ssid, server.arg("ssid").c_str(), sizeof(cfg.wifi_ssid) - 1);
         if (server.hasArg("wpass")) strncpy(cfg.wifi_pass, server.arg("wpass").c_str(), sizeof(cfg.wifi_pass) - 1);
+        if (server.hasArg("sip")) {
+            String sip = server.arg("sip");
+            sip.trim();
+            IPAddress parsed;
+            if (sip.length() > 0 && parsed.fromString(sip)) {
+                cfg.use_static_ip = 1;
+                for (int i = 0; i < 4; i++) cfg.ip[i] = parsed[i];
+            } else {
+                cfg.use_static_ip = 0;
+            }
+        }
+        if (server.hasArg("sgw")) {
+            IPAddress parsed;
+            if (parsed.fromString(server.arg("sgw"))) {
+                for (int i = 0; i < 4; i++) cfg.gw[i] = parsed[i];
+            }
+        }
+        if (server.hasArg("ssn")) {
+            IPAddress parsed;
+            if (parsed.fromString(server.arg("ssn"))) {
+                for (int i = 0; i < 4; i++) cfg.sn[i] = parsed[i];
+            }
+        }
         if (server.hasArg("mhost")) strncpy(cfg.mqtt_host, server.arg("mhost").c_str(), sizeof(cfg.mqtt_host) - 1);
         if (server.hasArg("mport")) cfg.mqtt_port = server.arg("mport").toInt();
         if (server.hasArg("muser")) strncpy(cfg.mqtt_user, server.arg("muser").c_str(), sizeof(cfg.mqtt_user) - 1);
